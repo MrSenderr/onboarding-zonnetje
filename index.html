@@ -516,25 +516,66 @@ function setGeslacht(g) {
 // ── Bestand bewaren ──────────────────────────────────────────────────────────
 // Via de serverfunctie, die de code uit de link controleert. Rechtstreeks in de
 // opslag schrijven mag sinds 20-11-2026 niet meer zonder inlog.
-async function bewaarBestand(soort, bestand) {
-  if (bestand.size > 9 * 1024 * 1024) throw new Error('Dit bestand is te groot (hooguit 9 MB)');
-  let res;
+// XMLHttpRequest en geen fetch, want alleen die vertelt hoe ver het versturen is.
+let bezigMetVersturen = 0;
+function bewaarBestand(soort, bestand, voortgang) {
+  if (bestand.size > 9 * 1024 * 1024) return Promise.reject(new Error('Dit bestand is te groot (hooguit 9 MB)'));
+  bezigMetVersturen++;
+  return new Promise((klaar, mis) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', `${SUBMIT_URL}?actie=upload&soort=${soort}&token=${encodeURIComponent(tokenVal)}`);
+    x.setRequestHeader('Authorization', 'Bearer ' + SB_KEY);
+    x.setRequestHeader('apikey', SB_KEY);
+    x.setRequestHeader('Content-Type', bestand.type || 'application/octet-stream');
+    x.upload.onprogress = e => {
+      if (voortgang && e.lengthComputable) voortgang(Math.min(99, Math.round(e.loaded / e.total * 100)));
+    };
+    x.onload = () => {
+      let data = {};
+      try { data = JSON.parse(x.responseText) || {}; } catch (e) { /* geen leesbaar antwoord */ }
+      if (x.status >= 200 && x.status < 300 && data.ok) klaar(data.pad);
+      else mis(new Error(data.error || 'Upload mislukt (' + x.status + ')'));
+    };
+    x.onerror = x.onabort = () => mis(new Error('Geen verbinding. Probeer het opnieuw.'));
+    x.send(bestand);
+  }).finally(() => { bezigMetVersturen--; });
+}
+window.addEventListener('beforeunload', e => { if (bezigMetVersturen) e.preventDefault(); });
+
+// Een foto van een telefoon is 2 tot 10 MB. Op 2000 beeldpunten blijft een ID
+// goed leesbaar en gaat hij veel sneller weg. Lukt verkleinen niet, of wordt hij
+// er niet kleiner van, dan gaat het origineel. Een pdf blijft zoals hij is.
+async function verklein(bestand) {
+  if (!/^image\/(jpeg|png)$/.test(bestand.type)) return bestand;
+  const adres = URL.createObjectURL(bestand);
   try {
-    res = await fetch(`${SUBMIT_URL}?actie=upload&soort=${soort}&token=${encodeURIComponent(tokenVal)}`, {
-      method: 'POST',
-      headers: { 'Authorization': 'Bearer ' + SB_KEY, 'apikey': SB_KEY, 'Content-Type': bestand.type || 'application/octet-stream' },
-      body: bestand,
-    });
+    const img = new Image();
+    img.src = adres;
+    await img.decode();
+    const deel = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width  = Math.round(img.naturalWidth * deel);
+    c.height = Math.round(img.naturalHeight * deel);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    const klein = await new Promise(ok => c.toBlob(ok, 'image/jpeg', .82));
+    return klein && klein.size < bestand.size ? klein : bestand;
   } catch (e) {
-    throw new Error('Geen verbinding. Probeer het opnieuw.');
+    return bestand;
+  } finally {
+    URL.revokeObjectURL(adres);
   }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) throw new Error(data.error || 'Upload mislukt (' + res.status + ')');
-  return data.pad;
 }
 
 // ── ID upload ─────────────────────────────────────────────────────────────────
-async function onIdUpload(input, zijde) {
+const idUploads = new Set(); // wat nog onderweg is; versturen wacht hierop
+function onIdUpload(input, zijde) {
+  const taak = uploadId(input, zijde).finally(() => idUploads.delete(taak));
+  idUploads.add(taak);
+}
+async function uploadId(input, zijde) {
   const file = input.files[0];
   if (!file) return;
   const sfx  = zijde === 'achter' ? '-achter' : '-voor';
@@ -542,15 +583,21 @@ async function onIdUpload(input, zijde) {
   const hoofd = document.getElementById('upload-hoofd' + sfx);
   const sub   = document.getElementById('upload-sub' + sfx);
   const icoon = document.getElementById('upload-icoon' + sfx);
+  // Kiest iemand een ander bestand, dan telt het vorige niet meer.
+  if (zijde === 'achter') idKopieAchterzijdeUrl = null; else idKopieUrl = null;
+  zone.classList.remove('heeft-bestand');
+  icoon.textContent = '⏳';
   hoofd.textContent = 'Bezig met uploaden…';
-  sub.textContent   = '';
+  sub.textContent   = 'Laat deze pagina open';
   zone.style.opacity = '.6';
+  input.disabled = true;
   try {
-    const path = await bewaarBestand(zijde, file);
+    const klein = await verklein(file);
+    const path  = await bewaarBestand(zijde, klein, p => { hoofd.textContent = `Bezig met uploaden… ${p}%`; });
     if (zijde === 'achter') { idKopieAchterzijdeUrl = path; }
     else                    { idKopieUrl = path; }
     hoofd.textContent = file.name;
-    sub.textContent   = (file.size / 1024 / 1024).toFixed(1) + ' MB — geüpload ✓';
+    sub.textContent   = 'Geüpload ✓';
     icoon.textContent = '✅';
     zone.classList.add('heeft-bestand');
   } catch (err) {
@@ -560,6 +607,7 @@ async function onIdUpload(input, zijde) {
     input.value = ''; // anders doet hetzelfde bestand nog eens kiezen niets
   } finally {
     zone.style.opacity = '';
+    input.disabled = false;
   }
 }
 
@@ -699,6 +747,23 @@ document.getElementById('onboarding-form').addEventListener('submit', async (e) 
   const btn = document.getElementById('submit-btn');
   btn.disabled = true;
   btn.textContent = 'Versturen…';
+  errEl.style.display = 'none';
+
+  // Is een ID-foto nog onderweg, dan eerst die afwachten; anders ging het
+  // formulier weg zonder. Mislukt hij, dan mag iemand zelf beslissen.
+  if (idUploads.size) {
+    btn.textContent = 'Wachten op je ID-kopie… laat deze pagina open';
+    await Promise.all(idUploads);
+    if (document.getElementById('upload-icoon-voor').textContent === '❌' ||
+        document.getElementById('upload-icoon-achter').textContent === '❌') {
+      errEl.textContent = 'Je ID-kopie is niet goed aangekomen, dus het formulier is nog niet verstuurd. Kies het bestand opnieuw, of druk nog eens op versturen om het later aan te leveren.';
+      errEl.style.display = '';
+      btn.disabled = false;
+      btn.textContent = 'Formulier versturen →';
+      return;
+    }
+    btn.textContent = 'Versturen…';
+  }
 
   // Eerst de verklaring wegschrijven, dan pas versturen. Lukt dat niet, dan gaat
   // het formulier niet weg: anders ontbreekt de verklaring zonder dat iemand het
@@ -708,7 +773,8 @@ document.getElementById('onboarding-form').addEventListener('submit', async (e) 
     const { blob, bestandsnaam } = await genereerLoonheffingPDF(fields, loonheffing, aok, sigData);
     loonheffingBlob = blob;
     loonheffingNaam = bestandsnaam;
-    loonheffingPad  = await bewaarBestand('loonheffing', blob);
+    loonheffingPad  = await bewaarBestand('loonheffing', blob, p => { btn.textContent = `Versturen… ${p}% — laat deze pagina open`; });
+    btn.textContent = 'Bijna klaar…';
   } catch (e) {
     console.error(e);
     errEl.textContent = 'Je loonheffingsverklaring kon niet worden bewaard, dus het formulier is nog niet verstuurd. ' + e.message;
@@ -843,7 +909,7 @@ new ResizeObserver(entries => {
 // ── PDF genereren ─────────────────────────────────────────────────────────────
 async function genereerLoonheffingPDF(fields, lhk, aokVal, sig) {
   const { jsPDF } = window.jspdf;
-  const doc   = new jsPDF({ unit:'mm', format:'a4' });
+  const doc   = new jsPDF({ unit:'mm', format:'a4', compress:true });
   const today = new Date().toLocaleDateString('nl-NL',{day:'2-digit',month:'2-digit',year:'numeric'});
 
   // Voorletters afleiden uit voornaam (bijv. "Jan Peter" → "J.P.")
@@ -994,7 +1060,7 @@ async function genereerLoonheffingPDF(fields, lhk, aokVal, sig) {
   doc.setDrawColor(205,191,160);
   doc.setLineWidth(0.4);
   doc.rect(20,y,90,38);
-  if (sig) doc.addImage(sig,'PNG',20,y,90,38);
+  if (sig) doc.addImage(sig,'PNG',20,y,90,38,undefined,'FAST');
   y += 44;
 
   // ── Verklaring ──
