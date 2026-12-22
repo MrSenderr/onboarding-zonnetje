@@ -604,6 +604,16 @@ async function init() {
     if (data.telefoonnummer) document.getElementById('telefoonnummer').value = data.telefoonnummer;
     if (data.geboortedatum)  document.getElementById('geboortedatum').value = data.geboortedatum;
 
+    // Al eens ingevuld: dan staat het er weer. BSN en IBAN geeft de server
+    // niet terug, die typt iemand altijd zelf.
+    const v = data.vooraf || {};
+    for (const k of ['straat','huisnummer','postcode','woonplaats','geboorteplaats','noodcontact_naam','noodcontact_tel']) {
+      if (v[k]) document.getElementById(k.replace('_','-')).value = v[k];
+    }
+    if (v.geslacht)    setGeslacht(v.geslacht);
+    if (v.tshirt_maat) setMaat(v.tshirt_maat);
+    if (typeof v.loonheffingskorting === 'boolean') setLoonheffing(v.loonheffingskorting);
+
     showState(null); // toon formulier
     document.getElementById('form-area').style.display = '';
 
